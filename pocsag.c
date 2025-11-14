@@ -5,69 +5,84 @@
 #include <strings.h>
 #include <time.h>
 
-//Check out main() at the bottom of the file
-//You can modify MIN_DELAY and MAX_DELAY to fit your needs.
+// =========================================================
+// CONSTANTS AND TYPES
+// =========================================================
 
+// Check out https://en.wikipedia.org/wiki/POCSAG
+// Also see http://www.itu.int/dms_pubrec/itu-r/rec/m/R-REC-M.584-2-199711-I!!PDF-E.pdf
+// They'll be handy when trying to understand this stuff.
 
-//Check out https://en.wikipedia.org/wiki/POCSAG
-//Also see http://www.itu.int/dms_pubrec/itu-r/rec/m/R-REC-M.584-2-199711-I!!PDF-E.pdf
-//They'll be handy when trying to understand this stuff.
-
-//The sync word exists at the start of every batch.
-//A batch is 16 words, so a sync word occurs every 16 data words.
+// The sync word exists at the start of every batch.
+// A batch is 16 words, so a sync word occurs every 16 data words.
 #define SYNC 0x7CD215D8
 
-//The idle word is used as padding before the address word, and at the end
-//of a message to indicate that the message is finished. Interestingly, the
-//idle word does not have a valid CRC code, while the sync word does.
+// The idle word is used as padding before the address word, and at the end
+// of a message to indicate that the message is finished.
 #define IDLE 0x7A89C197
 
-//One frame consists of a pair of two words
+// One frame consists of a pair of two words
 #define FRAME_SIZE 2
 
-//One batch consists of 8 frames, or 16 words
+// One batch consists of 8 frames, or 16 words
 #define BATCH_SIZE 16
 
-//The preamble comes before a message, and is a series of alternating
-//1,0,1,0... bits, for at least 576 bits. It exists to allow the receiver
-//to synchronize with the transmitter
+// The preamble comes before a message, and is a series of alternating
+// 1,0,1,0... bits, for at least 576 bits. It exists to allow the receiver
+// to synchronize with the transmitter
 #define PREAMBLE_LENGTH 576
 
-
-//These bits appear as the first bit of a word, 0 for an address word and
-//one for a data word
+// These bits appear as the first bit of a word, 0 for an address word and
+// one for a data word
 #define FLAG_ADDRESS 0x000000
 #define FLAG_MESSAGE 0x100000
 
-
-//The last two bits of an address word's data represent the data type
-//0x3 for text, and 0x0 for numeric.
-#define FLAG_TEXT_DATA 0x3
-#define FLAG_NUMERIC_DATA = 0x0;
-
-//Each data word can contain 20 bits of text information. Each character is
-//7 bits wide, ASCII encoded. The bit order of the characters is reversed from
-//the normal bit order; the most significant bit of a word corresponds to the
-//least significant bit of a character it is encoding. The characters are split
-//across the words of a message to ensure maximal usage of all bits.
+// Each data word can contain 20 bits of text information. Each character is
+// 7 bits wide, ASCII encoded.
 #define TEXT_BITS_PER_WORD 20
-
-//As mentioned above, characters are 7 bit ASCII encoded
 #define TEXT_BITS_PER_CHAR 7
-
-//Length of CRC codes in bits
 #define CRC_BITS 10
-
-//The CRC generator polynomial
 #define CRC_GENERATOR 0b11101101001
+
+// The last two bits of an address word's data represent the data type
+// (Function Codes 0-3).
+#define FLAG_FUNC_0 0x0 // Alert/Numeric
+#define FLAG_FUNC_1 0x1 // Numeric
+#define FLAG_FUNC_2 0x2 // Numeric
+#define FLAG_FUNC_3 0x3 // Alpha (Text)
+typedef uint32_t FunctionCode;
+
+// PCM/Audio Constants
+#define SYMRATE 38400
+#define SAMPLE_RATE 22050
+#define BAUD_RATE 512
+#define MIN_DELAY 1
+#define MAX_DELAY 10
+
+// =========================================================
+// FUNCTION PROTOTYPES
+// =========================================================
+
+uint32_t crc(uint32_t inputMsg);
+uint32_t parity(uint32_t x);
+uint32_t encodeCodeword(uint32_t msg);
+uint32_t encodeASCII(uint32_t initial_offset, char* str, uint32_t* out);
+uint32_t addressOffset(uint32_t address);
+// NEW: Added FunctionCode parameter to encode the correct message type.
+void encodeTransmission(int address, char* message, uint32_t* out, FunctionCode functionCode);
+// NEW: Added FunctionCode parameter, though it does not change the message length calculation for ASCII messages.
+size_t messageLength(int address, int numChars, FunctionCode functionCode); 
+size_t pcmTransmissionLength(uint32_t sampleRate, uint32_t baudRate, size_t transmissionLength);
+void pcmEncodeTransmission(uint32_t sampleRate, uint32_t baudRate, uint32_t* transmission, size_t transmissionLength, uint8_t* out);
+
+
+// =========================================================
+// FUNCTION DEFINITIONS
+// =========================================================
 
 /**
  * Calculate the CRC error checking code for the given word.
  * Messages use a 10 bit CRC computed from the 21 data bits.
- * This is calculated through a binary polynomial long division, returning
- * the remainder.
- * See https://en.wikipedia.org/wiki/Cyclic_redundancy_check#Computation
- * for more information.
  */
 uint32_t crc(uint32_t inputMsg) {
     //Align MSB of denominatorerator with MSB of message
@@ -95,7 +110,6 @@ uint32_t crc(uint32_t inputMsg) {
     return msg & 0x3FF;
 }
 
-
 /**
  * Calculates the even parity bit for a message.
  * If the number of bits in the message is even, return 0, else return 1.
@@ -104,10 +118,7 @@ uint32_t parity(uint32_t x) {
     //Our parity bit
     uint32_t p = 0;
 
-    //We xor p with each bit of the input value. This works because
-    //xoring two one-bits will cancel out and leave a zero bit.  Thus
-    //xoring any even number of one bits will result in zero, and xoring
-    //any odd number of one bits will result in one.
+    //We xor p with each bit of the input value.
     for (int i = 0; i < 32; i++) {
         p ^= (x & 1);
         x >>= 1;
@@ -126,11 +137,7 @@ uint32_t encodeCodeword(uint32_t msg) {
 
 /**
  * ASCII encode a null-terminated string as a series of codewords, written
- * to (*out). Returns the number of codewords written. Caller should ensure
- * that enough memory is allocated in (*out) to contain the message
- *
- * initial_offset indicates which word in the current batch the function is
- * beginning at, so that it can insert SYNC words at appropriate locations.
+ * to (*out). Returns the number of codewords written.
  */
 uint32_t encodeASCII(uint32_t initial_offset, char* str, uint32_t* out) {
     //Number of words written to *out
@@ -148,7 +155,7 @@ uint32_t encodeASCII(uint32_t initial_offset, char* str, uint32_t* out) {
     while (*str != 0) {
         unsigned char c = *str;
         str++;
-        //Encode the character bits backwards
+        //Encode the character bits backwards (LSB first)
         for (int i = 0; i < TEXT_BITS_PER_CHAR; i++) {
             currentWord <<= 1;
             currentWord |= (c >> i) & 1;
@@ -164,7 +171,6 @@ uint32_t encodeASCII(uint32_t initial_offset, char* str, uint32_t* out) {
                 wordPosition++;
                 if (wordPosition == BATCH_SIZE) {
                     //We've filled a full batch, time to insert a SYNC word
-                    //and start a new one.
                     *out = SYNC;
                     out++;
                     numWordsWritten++;
@@ -185,7 +191,6 @@ uint32_t encodeASCII(uint32_t initial_offset, char* str, uint32_t* out) {
         wordPosition++;
         if (wordPosition == BATCH_SIZE) {
             //We've filled a full batch, time to insert a SYNC word
-            //and start a new one.
             *out = SYNC;
             out++;
             numWordsWritten++;
@@ -200,24 +205,19 @@ uint32_t encodeASCII(uint32_t initial_offset, char* str, uint32_t* out) {
  * An address of 21 bits, but only 18 of those bits are encoded in the address
  * word itself. The remaining 3 bits are derived from which frame in the batch
  * is the address word. This calculates the number of words (not frames!)
- * which must precede the address word so that it is in the right spot. These
- * words will be filled with the idle value.
+ * which must precede the address word. These words will be filled with the idle value.
  */
 uint32_t addressOffset(uint32_t address) {
     return (address & 0x7) * FRAME_SIZE;
 }
 
 /**
- * Encode a full text POCSAG transmission addressed to (address).
- * (*message) is a null terminated C string.
- * (*out) is the destination to which the transmission will be written.
+ * Encode a full POCSAG transmission addressed to (address) with the given Function Code.
+ * The Function Code determines the message type (e.g., text, numeric).
  */
-void encodeTransmission(int address, char* message, uint32_t* out) {
+void encodeTransmission(int address, char* message, uint32_t* out, FunctionCode functionCode) {
 
-    
     //Encode preamble
-    //Alternating 1,0,1,0 bits for 576 bits, used for receiver to synchronize
-    //with transmitter
     for (int i = 0; i < PREAMBLE_LENGTH / 32; i++) {
         *out = 0xAAAAAAAA;
         out++;
@@ -229,18 +229,17 @@ void encodeTransmission(int address, char* message, uint32_t* out) {
     *out = SYNC;
     out++;
 
-    //Write out padding before adderss word
+    //Write out padding before address word
     int prefixLength = addressOffset(address);
     for (int i = 0; i < prefixLength; i++) {
         *out = IDLE;
         out++;
     }
 
-    //Write address word.
-    //The last two bits of word's data contain the message type
-    //The 3 least significant bits are dropped, as those are encoded by the
-    //word's location.
-    *out = encodeCodeword( ((address >> 3) << 2) | FLAG_TEXT_DATA);
+    // Write address word. The Function Code is inserted here (bits 1-2).
+    // The 3 least significant bits of the address are dropped, as those are encoded by the
+    // word's location (address offset).
+    *out = encodeCodeword( ((address >> 3) << 2) | functionCode);
     out++;
 
     //Encode the message itself
@@ -262,10 +261,11 @@ void encodeTransmission(int address, char* message, uint32_t* out) {
 }
 
 /**
- * Calculates the length in words of a text POCSAG message, given the address
- * and the number of characters to be transmitted.
+ * Calculates the length in words of a POCSAG message.
+ * The FunctionCode is included for consistency but does not affect the length
+ * calculation for a standard ASCII/Text message.
  */
-size_t textMessageLength(int address, int numChars) {
+size_t messageLength(int address, int numChars, FunctionCode functionCode) {
     size_t numWords = 0;
 
     //Padding before address word.
@@ -276,7 +276,7 @@ size_t textMessageLength(int address, int numChars) {
 
     //numChars * 7 bits per character / 20 bits per word, rounding up
     numWords += (numChars * TEXT_BITS_PER_CHAR + (TEXT_BITS_PER_WORD - 1))
-                    / TEXT_BITS_PER_WORD;
+                                     / TEXT_BITS_PER_WORD;
 
     //Idle word representing end of message
     numWords++;
@@ -289,44 +289,25 @@ size_t textMessageLength(int address, int numChars) {
     numWords += numWords / BATCH_SIZE;
 
     //Preamble of 576 alternating 1,0,1,0 bits before the message
-    //Even though this comes first, we add it to the length last so it
-    //doesn't affect the other word-based calculations
     numWords += PREAMBLE_LENGTH / 32;
 
     return numWords;
 }
 
-//=== ALRIGHTY, time for some stuff completely unrelated to POCSAG itself. ===
-//We need to be able to encode this data as PCM audio for multimon-ng to decode.
-//It expects input at a sample rate of 22050 Hz, but that does not divide well
-//into any of the valid POCSAG baud rates of 512, 1200, or 2400. So instead,
-//we're going to encode data at a sample rate of 38400 Hz, which is an evenly
-//divisible by all of those baud rates, and then "resample" to 22050 Hz  with no
-//interpolation whatsoever. Audio engineers would hate me here...
-
-
-//Samples are 16 bit signed PCM audio samples.
-//A negative value represents 1, while a positive value represents 0
-//No value represents a pause in the signal
-
-#define SYMRATE 38400
-
+/**
+ * Calculates the length of the PCM transmission.
+ * (32 bits per word * (sampleRate / baudRate) samples * 2 bytes/sample)
+ */
 size_t pcmTransmissionLength(
         uint32_t sampleRate,
         uint32_t baudRate,
         size_t transmissionLength) {
-    //32 bits per word * (sampleRate / baudRate) samples.
-    //Each sample is 16 bits, but we encode to an 8 bit array.
     return transmissionLength * 32 * sampleRate / baudRate * 2;
 }
 
 /**
- * sampleRate: Sample rate of output data
- * baudRate: Baud rate ouf output data
- * (*transmission): POCSAG-encoded message to transmit
- * transmissionLength: length in words of the transmission
- * (*out): Destination for output audio samples. Should be at least
- *         (transmissionLength * 32 * sampleRate / baudRate * 2) bytes in size.
+ * PCM-encodes the transmission for SDR use.
+ * It encodes data at SYMRATE (38400 Hz) and then "resamples" to SAMPLE_RATE (22050 Hz).
  */
 void pcmEncodeTransmission(
         uint32_t sampleRate,
@@ -342,21 +323,16 @@ void pcmEncodeTransmission(
     int16_t* samples =
         (int16_t*) malloc(sizeof(int16_t) * transmissionLength * 32 * repeatsPerBit);
 
-    
-    //Encode transmission as an audio signal
-    
     //Pointer to samples we can modify in the loop
     int16_t* psamples = samples;
     for (size_t i = 0; i < transmissionLength; i++) {
-
-        //Word to encode
         uint32_t val = *(transmission + i);
-
         for (int bitNum = 0; bitNum < 32; bitNum++) {
 
             //Encode from most significant to least significant bit
             int bit = (val >> (31 - bitNum)) & 1;
             int16_t sample;
+            // A negative value represents 1, while a positive value represents 0 (FSK simulation)
             if (bit == 0) {
                 sample = 32767 / 2;
             } else {
@@ -375,7 +351,7 @@ void pcmEncodeTransmission(
     size_t outputSize =
         pcmTransmissionLength(sampleRate, baudRate, transmissionLength);
     for (size_t i = 0; i < outputSize; i += 2) {
-        //Round to closest index in input data which corresponds to output index
+        //Round to closest index in input data which corresponds to output index (nearest neighbor resampling)
         int16_t inSample = *(samples + (i / 2) * SYMRATE / sampleRate);
         
         //Write little-endian
@@ -388,18 +364,14 @@ void pcmEncodeTransmission(
 }
 
 
-#define SAMPLE_RATE 22050
-#define BAUD_RATE 512
-
-#define MIN_DELAY 1
-#define MAX_DELAY 10
+// =========================================================
+// MAIN FUNCTION
+// =========================================================
 
 int main() {
-    //Read in lines from STDIN.
-    //Lines are in the format of address:message
-    //The program will encode transmissions for each message, writing them
-    //to STDOUT. It will also encode a rand amount of silence between them,
-    //from 1-10 seconds in length, to act as a simulated "delay".
+    // Read in lines from STDIN.
+    // Lines are expected in the format of **address:message** OR **address:function:message**.
+    // The default function code is FLAG_FUNC_3 (Alpha/Text).
     char line[65536];
     srand(time(NULL));
     for (;;) {
@@ -409,68 +381,109 @@ int main() {
             return 0;
         }
 
-        // fgets() returns the line *with* the trailing \n, which I don't want.
-        // To remove that, set the null terminator to be one earlier than it is
-        // if the string ends with a newline.
+        // --- Input Cleaning
         size_t line_length = strlen(line);
         if (line_length == 0) {
-            return 0;
+            continue;
         }
 
+        // Remove trailing newline and carriage return characters
         if (line[line_length - 1] == '\n') {
             line_length--;
             line[line_length] = 0;
-            if (line_length == 0) {
-                continue;
-            }
         }
-
-        // Be nice and ignore a trailing \r too, though, how did that get here?
-        if (line[line_length - 1] == '\r') {
+        if (line_length > 0 && line[line_length - 1] == '\r') {
             line_length--;
             line[line_length] = 0;
-            if (line_length == 0) {
-                continue;
-            }
+        }
+        
+        if (line_length == 0) {
+             continue;
         }
 
-        size_t colonIndex = 0;
-        for (size_t i = 0; i < sizeof(line); i++) {
-            if (line[i] == 0) {
-                fprintf(stderr, "Malformed Line!\n");
-                return 1;
-            }
+        // --- Parsing
+        size_t colonIndex1 = 0;
+        size_t colonIndex2 = 0;
+        uint32_t colonCount = 0;
+        
+        // Find colon separators to determine input format (ADDR:MSG vs. ADDR:FUNC:MSG)
+        for (size_t i = 0; i < line_length; i++) {
             if (line[i] == ':') {
-                colonIndex = i;
-                break;
+                colonCount++;
+                if (colonCount == 1) {
+                    colonIndex1 = i;
+                } else if (colonCount == 2) {
+                    colonIndex2 = i;
+                    break; // Stop after finding the second colon
+                }
             }
         }
 
-        uint32_t address = (uint32_t) strtol(line, NULL, 10);
+        if (colonCount == 0) {
+            fprintf(stderr, "Malformed Line: Missing colon separator(s)!\n");
+            return 1;
+        }
 
-        // Largest 21-bit address
+        uint32_t address = 0;
+        FunctionCode functionCode = FLAG_FUNC_3;
+        char* message = NULL;
+
+        // Case 1: ADDRESS:MESSAGE (One colon)
+        if (colonCount == 1) {
+            address = (uint32_t) strtol(line, NULL, 10);
+            message = line + colonIndex1 + 1;
+            functionCode = FLAG_FUNC_3; // Default to Alpha/Text (3)
+            
+        // Case 2: ADDRESS:FUNCTION:MESSAGE (Two colons)
+        } else if (colonCount == 2) {
+            // Parse Address: Temporarily null-terminate to parse the address part
+            line[colonIndex1] = 0; 
+            address = (uint32_t) strtol(line, NULL, 10);
+            line[colonIndex1] = ':'; // Restore colon
+
+            // Parse Function: Temporarily null-terminate to parse the function code
+            line[colonIndex2] = 0; 
+            char* funcStr = line + colonIndex1 + 1;
+            uint32_t funcNum = (uint32_t) strtol(funcStr, NULL, 10);
+            line[colonIndex2] = ':'; // Restore colon
+            
+            if (funcNum > 3) {
+                 fprintf(stderr, "Invalid Function: %u. Must be between 0 and 3.\n", funcNum);
+                 return 1;
+            }
+            functionCode = funcNum;
+
+            // Message starts after the second colon
+            message = line + colonIndex2 + 1;
+        } else {
+             fprintf(stderr, "Malformed Line: Too many colons! Expected ADDR:MSG or ADDR:FUNC:MSG.\n");
+             return 1;
+        }
+
+        // Address validation (Largest 21-bit address)
         if (address > 2097151) {
             fprintf(stderr, "Address exceeds 21 bits: %u\n", address);
             return 1;
         }
 
-        char* message = line + colonIndex + 1;
-
-        size_t messageLength = textMessageLength(address, strlen(message));
+        // --- Encoding and Output
+        // Renamed variable from 'messageLength' to 'requiredMessageLength' to avoid shadowing the function name.
+        size_t requiredMessageLength = messageLength(address, strlen(message), functionCode);
 
         uint32_t* transmission =
-            (uint32_t*) malloc(sizeof(uint32_t) * messageLength);
+             (uint32_t*) malloc(sizeof(uint32_t) * requiredMessageLength);
 
-        encodeTransmission(address, message, transmission);
+        // NEW: Passing the determined functionCode to the encoder.
+        encodeTransmission(address, message, transmission, functionCode);
 
         size_t pcmLength =
-            pcmTransmissionLength(SAMPLE_RATE, BAUD_RATE, messageLength);
+             pcmTransmissionLength(SAMPLE_RATE, BAUD_RATE, requiredMessageLength);
 
         uint8_t* pcm =
-            (uint8_t*) malloc(sizeof(uint8_t) * pcmLength);
+             (uint8_t*) malloc(sizeof(uint8_t) * pcmLength);
 
         pcmEncodeTransmission(
-                SAMPLE_RATE, BAUD_RATE, transmission, messageLength, pcm);
+                 SAMPLE_RATE, BAUD_RATE, transmission, requiredMessageLength, pcm);
 
         //Write as series of little endian 16 bit samples
         fwrite(pcm, sizeof(uint8_t), pcmLength, stdout);
@@ -478,16 +491,13 @@ int main() {
         free(transmission);
         free(pcm);
 
-        //Generate rand amount of silence. Silence is a sample with
-        //a value of 0.
-        
-        //1-10 seconds
+        // Generate rand amount of silence (0-value samples).
+        // 1-10 seconds
         size_t silenceLength = rand() % (SAMPLE_RATE * (MAX_DELAY - MIN_DELAY)) + MIN_DELAY;
 
         //Since the values are zero, endianness doesn't matter here
         uint16_t* silence =
-            (uint16_t*) malloc(sizeof(uint16_t) * silenceLength);
-
+             (uint16_t*) malloc(sizeof(uint16_t) * silenceLength);
         bzero(silence, sizeof(uint16_t) * silenceLength);
         fwrite(silence, sizeof(uint16_t), silenceLength, stdout);
         free(silence);
